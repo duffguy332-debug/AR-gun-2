@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>سيبوا دانيال لوحده</title>
+<style>
+:root{--red:#ff2d3f;--dim:#5c0f17;--line:#2a2a2a;--mute:#999;color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,"Noto Sans Arabic",sans-serif}
+body{background:#000;color:#fff;min-height:100vh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom))}
+main{max-width:460px;margin:auto;display:flex;flex-direction:column;gap:16px;text-align:center}
+h1{font-size:clamp(2rem,10vw,2.8rem);font-weight:900;line-height:1.35}
+#power{width:190px;height:190px;margin:8px auto;border-radius:50%;border:8px solid var(--dim);background:#000;color:#fff;font-size:1.5rem;font-weight:800;cursor:pointer}
+#power[aria-checked=true]{background:var(--red);border-color:#ff8a93;animation:pulse 1.8s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 #ff2d3f99}100%{box-shadow:0 0 0 28px #ff2d3f00}}
+#status{min-height:3em;color:var(--mute);line-height:1.5}
+#status.err{color:var(--red)}
+.row{display:flex;gap:8px}
+button.b,select{flex:1;min-height:48px;border:1px solid var(--line);border-radius:10px;background:#000;color:#fff;font-size:1rem;padding:0 8px}
+button:focus-visible,select:focus-visible{outline:3px solid #fff;outline-offset:3px}
+#live{min-height:120px;border-block:2px solid var(--dim);padding:16px 0;font-size:1.5rem;line-height:1.6;overflow-wrap:anywhere}
+#live:empty::before{content:"الكلام اللي بيتسمع هيظهر هنا";color:var(--mute);font-size:1rem}
+#log{list-style:none;color:var(--mute);line-height:1.9;font-size:.9rem}
+small{color:var(--mute);line-height:1.7}
+#alert{position:fixed;inset:0;background:var(--red);display:none;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;z-index:9}
+#alert.show{display:flex}
+#alert b{font-size:clamp(2.4rem,13vw,4.5rem);line-height:1.4}
+#alert span{font-size:1.3rem}
+@media (prefers-reduced-motion:reduce){#power{animation:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <h1>سيبوا دانيال لوحده</h1>
+  <button id="power" role="switch" aria-checked="false">تشغيل</button>
+  <p id="status" aria-live="polite">اسمح بالمايك وبعدين اضغط تشغيل.</p>
+  <div class="row">
+    <button class="b" id="perm">السماح بالمايك</button>
+    <button class="b" id="test">جرّب الصوت</button>
+  </div>
+  <div class="row">
+    <select id="lang" aria-label="لغة الاستماع">
+      <option value="ar-EG">عربي (الأفضل)</option>
+      <option value="en-US">English</option>
+      <option value="auto">تبديل تلقائي عربي / English</option>
+    </select>
+  </div>
+  <div id="live" aria-live="off"></div>
+  <ul id="log"></ul>
+  <small>كلمات التنبيه: Dodo، Daniel، تعالا<br>سيب الصفحة مفتوحة والشاشة شغالة. محتاج إنترنت.</small>
+</main>
+<div id="alert" role="alert"><b>سيبوا دانيال لوحده!</b><span id="heard"></span></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const synth = window.speechSynthesis;
+const PHRASE = "سيبوا دانيال لوحده!";
+
+let on = false, rec = null, speaking = false, timer = null;
+let autoLang = "ar-EG", lastTrigger = 0, netErrors = 0, wakeLock = null, utter = null;
+
+function status(text, isError) {
+  $("status").textContent = text;
+  $("status").className = isError ? "err" : "";
+}
+
+/* توحيد شكل الكلام العربي والإنجليزي قبل المقارنة */
+function normalize(t) {
+  return t.toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[أإآ]/g, "ا").replace(/ى/g, "ي")
+    .replace(/[^a-z\u0621-\u064A]+/g, " ").trim();
+}
+
+const TRIGGERS = [
+  ["Dodo",   / (dodo|do do|doodoo|و?دودو|يا ?دودو|دو دو) /],
+  ["Daniel", / (daniel|daniels|danial|و?دانيال|و?دانييل|و?دانيل|يادانيال) /],
+  ["تعالا",  / (و?تعال|و?تعالا|و?تعالي|taala|ta ala) /]
+];
+
+function findTrigger(text) {
+  const t = " " + normalize(text) + " ";
+  const hit = TRIGGERS.find(([, re]) => re.test(t));
+  return hit ? hit[0] : null;
+}
+
+async function askMic() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    status("المتصفح مش سامح بالمايك هنا. افتح الصفحة من رابط https في Chrome.", true);
+    return false;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach(t => t.stop()); // نسيب المايك للتعرف على الصوت
+    $("perm").textContent = "المايك مسموح ✓";
+    if (!on) status("تمام. اضغط تشغيل.");
+    return true;
+  } catch (e) {
+    status(e.name === "NotFoundError"
+      ? "مفيش مايك متاح على الجهاز."
+      : "المايك مرفوض. من القفل جنب العنوان: الأذونات ← الميكروفون ← سماح.", true);
+    return false;
+  }
+}
+
+function schedule(ms = 250) {
+  clearTimeout(timer);
+  if (on && !speaking && !document.hidden) timer = setTimeout(listen, ms);
+}
+
+function listen() {
+  if (!on || speaking || rec || document.hidden) return;
+  const r = new SR();
+  const choice = $("lang").value;
+  r.lang = choice === "auto" ? autoLang : choice;
+  r.continuous = false;       // جلسة لكل جملة: أثبت على أندرويد
+  r.interimResults = true;
+  r.maxAlternatives = 3;
+  let fired = false;          // تنبيه واحد بس لكل جملة
+
+  r.onstart = () => status("بسمع... (" + (r.lang === "ar-EG" ? "عربي" : "English") + ")");
+  r.onresult = e => {
+    if (rec !== r) return;
+    netErrors = 0;
+    const results = Array.from(e.results);
+    $("live").textContent = results.map(x => x[0].transcript).join(" ");
+    if (fired) return;
+    for (let i = 0; i < r.maxAlternatives; i++) {
+      const word = findTrigger(results.map(x => (x[i] || x[0]).transcript).join(" "));
+      if (word) { fired = true; trigger(word); break; }
+    }
+  };
+  r.onerror = e => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      stop();
+      status("التعرف على الصوت مرفوض. اسمح بالمايك وتأكد إنك فاتح من https في Chrome.", true);
+    } else if (e.error === "network") {
+      netErrors++;
+      status("مشكلة في الإنترنت. هحاول تاني...", true);
+    } else if (e.error === "audio-capture") {
+      netErrors++;
+      status("المايك مشغول أو مش موجود. هحاول تاني...", true);
+    } else if (e.error === "language-not-supported") {
+      stop();
+      status("اللغة دي مش مدعومة على الجهاز. اختار لغة تانية.", true);
+    }
+  };
+  r.onend = () => {
+    if (rec !== r) return;
+    rec = null;
+    autoLang = autoLang === "ar-EG" ? "en-US" : "ar-EG";
+    schedule(netErrors ? Math.min(1000 * 2 ** netErrors, 15000) : 250);
+  };
+
+  rec = r;
+  try { r.start(); }
+  catch { rec = null; schedule(1000); }
+}
+
+function killRec() {
+  const r = rec;
+  rec = null;
+  if (r) try { r.abort(); } catch {}
+}
+
+/* بنقفل الاستماع وقت الكلام علشان التطبيق ما يسمعش نفسه ويكرر */
+function speak() {
+  if (!synth) return status("المتصفح ده مش بيدعم تحويل النص لصوت.", true);
+  speaking = true;
+  clearTimeout(timer);
+  killRec();
+  synth.cancel();
+  const u = utter = new SpeechSynthesisUtterance(PHRASE);
+  u.lang = "ar-SA";
+  const voice = synth.getVoices().find(v => /^ar([-_]|$)/i.test(v.lang));
+  if (voice) { u.voice = voice; u.lang = voice.lang; }
+  let done = false, guard;
+  const finish = () => {
+    if (done || utter !== u) return;
+    done = true;
+    clearTimeout(guard);
+    speaking = false;
+    schedule(700);
+  };
+  u.onend = finish;
+  u.onerror = () => {
+    status("الصوت ما اشتغلش. ثبّت صوت عربي من إعدادات «تحويل النص إلى كلام».", true);
+    finish();
+  };
+  guard = setTimeout(finish, 6000);
+  synth.speak(u);
+}
+
+function trigger(word) {
+  if (Date.now() - lastTrigger < 3000) return;
+  lastTrigger = Date.now();
+  $("heard").textContent = "سمعت: " + word;
+  $("alert").classList.add("show");
+  setTimeout(() => $("alert").classList.remove("show"), 2500);
+  navigator.vibrate?.([200, 100, 200]);
+  const li = document.createElement("li");
+  li.textContent = new Date().toLocaleTimeString("ar-EG") + " — " + word;
+  $("log").prepend(li);
+  while ($("log").children.length > 5) $("log").lastChild.remove();
+  speak();
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+}
+
+function setSwitch(value) {
+  $("power").setAttribute("aria-checked", value);
+  $("power").textContent = value ? "إيقاف" : "تشغيل";
+}
+
+async function start() {
+  if (!SR) return status("التعرف على الصوت مش مدعوم هنا. استخدم Google Chrome.", true);
+  on = true; netErrors = 0;
+  setSwitch(true);
+  // تفعيل الصوت من ضغطة المستخدم
+  if (synth) { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; synth.speak(u); }
+  if (!await askMic()) return stop(true);
+  if (!on) return;
+  keepAwake();
+  listen();
+}
+
+function stop(keepMessage) {
+  on = false; speaking = false; utter = null;
+  clearTimeout(timer);
+  killRec();
+  synth?.cancel();
+  wakeLock?.release().catch(() => {});
+  setSwitch(false);
+  if (!keepMessage) status("متوقف.");
+}
+
+$("power").onclick = () => on ? stop() : start();
+$("perm").onclick = askMic;
+$("test").onclick = speak;
+$("lang").onchange = () => { killRec(); schedule(); };
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { clearTimeout(timer); killRec(); }
+  else if (on) { keepAwake(); schedule(); }
+});
+synth?.getVoices();
+
+if (!SR) status("التعرف على الصوت مش مدعوم هنا. استخدم Google Chrome.", true);
+else if (!window.isSecureContext) status("افتح الصفحة من رابط https علشان المايك يشتغل.", true);
+</script>
+</body>
+</html>
